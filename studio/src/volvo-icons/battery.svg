@@ -1,0 +1,6 @@
+<svg preserveAspectRatio="none" overflow="visible" style="display: block;" width="44" height="24" viewBox="0 0 44 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+<g id="Shape">
+<path d="M36 0C38.2091 0 40 1.79086 40 4V20C40 22.2091 38.2091 24 36 24L4 24C1.79086 24 0 22.2091 0 20V4C0 1.79086 1.79086 0 4 0H36ZM38 4V20C38 21.1046 37.1046 22 36 22L4 22C2.89543 22 2 21.1046 2 20L2 4C2 2.89543 2.89543 2 4 2L36 2C37.1046 2 38 2.89543 38 4Z" fill-rule="evenodd" clip-rule="evenodd" fill="#737373"/>
+<path d="M42 18C43.1046 18 44 17.1046 44 16V8C44 6.89543 43.1046 6 42 6V18Z" fill="#737373"/>
+</g>
+</svg>
