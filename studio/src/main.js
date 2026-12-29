@@ -3,6 +3,8 @@ import studioStyles from './style.css?inline';
 import { BENTO_LIMIT, bentoStories, isInBento, blankQuarter, blankStory, escapeHtml as e, exampleWorkspace, formatQuarterLabel, nextQuarter, SIZES, STATUSES, statusLabel, storyFromRow, storiesFromLegacy, TIERS, validateWorkspace } from './model.js';
 import { loadWorkspace, saveWorkspace } from './storage.js';
 import { volvoIcons, volvoIcon } from './volvo-icons.js';
+import { applyReferenceConflict, reconcileReferences, referenceConflicts, sameReferenceContent } from './reference-sync.js';
+import wordmark from './assets/volvo-wordmark.png';
 
 const localReferenceBundles = import.meta.env.VITE_DISABLE_LOCAL_REFERENCES === '1' ? [] : Object.values(import.meta.glob('./local/*.json', { eager: true, import: 'default' }));
 const app = document.querySelector('#app');
@@ -73,16 +75,18 @@ function download(name, content, type) {
 
 function storyTile(story, index, renderMode = mode) {
   const image = story.tier === 'small' ? '' : safeImage(story.image);
+  const overlay = story.tier === 'small' ? '' : safeImage(story.imageOverlay);
   const isSelected = renderMode === 'edit' && draftStory?.id === story.id;
   return `<button type="button" class="story-tile story-tile--${e(TIERS.includes(story.tier) ? story.tier : 'medium')} ${image ? 'has-image' : `story-tone-${index % 4}`} ${isSelected ? 'is-selected' : ''}" data-action="story-detail" data-id="${e(story.id)}" ${renderMode === 'edit' ? `aria-pressed="${isSelected}"` : ''} aria-label="${renderMode === 'edit' ? 'Edit' : 'View'} bento candidate: ${text(story.headline || 'untitled candidate')}">
-    ${image ? `<img class="story-tile__image" src="${image}" alt="">` : ''}
+    ${image ? `<img class="story-tile__image${story.imageFit === 'contain' ? ' story-tile__image--contain' : ''}" src="${image}" alt="">` : ''}
     <span class="story-tile__shade"></span>
+    ${overlay ? `<img class="story-tile__overlay" src="${overlay}" alt="">` : ''}
     <span class="story-tile__content">
       <span class="story-tile__top">${story.icon === 'source' && safeImage(story.iconData) ? `<img class="story-icon" src="${safeImage(story.iconData)}" alt="">` : volvoIcon(story.icon)}<span class="region-flags">${regionFlags(story.regions)}</span>${story.status !== 'unknown' ? shortStatus(story.status) : ''}</span>
       <span class="story-tile__bottom">
         <strong>${text(story.headline || 'Untitled candidate')}</strong>
         ${story.summary ? `<span class="story-tile__summary">${text(story.summary)}</span>` : ''}
-        <span class="tile-meta">${story.category ? `<span class="tag tag--${categoryClass(story.category)}">${text(story.category)}</span>` : ''}${story.platform && story.platform !== 'Not assessed' ? `<span class="tag tag--outline">${text(story.platform)}</span>` : ''}</span>
+        <span class="tile-meta">${story.category ? `<span class="tag tag--${categoryClass(story.category)}">${text(story.category)}</span>` : ''}${story.platform && story.platform !== 'Not assessed' ? `<span class="tag tag--outline">${text(story.platform)}</span>` : ''}${String(story.sourceLabels || '').split(',').map(label => label.trim()).filter(Boolean).map(label => `<span class="tag tag--outline tag--source">${text(label)}</span>`).join('')}</span>
       </span>
     </span>
   </button>`;
@@ -118,7 +122,7 @@ function timelineMarkup() {
     const shown = quarters.find(quarter => quarter.id === workspace.selectedQuarter)
       || quarters.filter(quarter => quarter.referenceSource).sort((a, b) => (b.referenceRevision || 1) - (a.referenceRevision || 1))[0] || quarters[0];
     primary.push(`<button class="quarter ${shown.id === workspace.selectedQuarter ? 'is-active' : ''}" data-action="select-quarter" data-id="${e(shown.id)}" ${shown.id === workspace.selectedQuarter ? 'aria-current="true"' : ''}><span>${text(label)}</span></button>`);
-    alternatives.push(...quarters.filter(quarter => quarter !== shown).map(quarter => `<button data-action="select-quarter" data-id="${e(quarter.id)}">${text(label)} · ${quarter.referenceSource ? `Reference copy v${Number(quarter.referenceRevision) || 1}` : quarter.illustrative ? 'Illustrative workspace' : 'Workspace copy'}</button>`));
+    alternatives.push(...quarters.filter(quarter => quarter !== shown).map(quarter => `<button data-action="select-quarter" data-id="${e(quarter.id)}">${text(label)} · ${quarter.referenceSource ? `Reference copy v${Number(quarter.referenceRevision) || 1}` : quarter.illustrative ? 'Illustrative workspace' : 'Workspace copy'}${referenceConflicts(quarter).length ? ' · Review edits' : ''}</button>`));
   }
   return `<nav class="timeline" aria-label="Quarter releases">${primary.join('')}</nav>${alternatives.length ? `<details class="timeline-versions"><summary>Other versions</summary><div>${alternatives.join('')}</div></details>` : ''}`;
 }
@@ -137,8 +141,9 @@ window.addEventListener('resize', revealActiveQuarter);
 function render() {
   const q = current();
   if (!q) return;
+  const pendingElsewhere = workspace.quarters.find(quarter => quarter.id !== q.id && referenceConflicts(quarter).length);
   app.innerHTML = `<header class="topbar">
-      <div class="brand"><span class="brand__mark">V O L V O</span><span class="brand__divider"></span><span>Software Bento Studio</span></div>
+      <div class="brand"><button class="brand__mark" type="button" data-action="home" aria-label="Bento Studio home"><img src="${wordmark}" alt=""></button><span class="brand__divider"></span><span>Software Bento Studio</span></div>
       <div class="top-actions">
         <button class="button button--orange" data-action="new-bento">${icon('plus')} Make a new bento</button>
         <details class="export-menu"><summary class="button button--blue">${icon('download')} Export bento</summary><div class="export-menu__items">
@@ -153,6 +158,7 @@ function render() {
     </header>
     <main id="main">
       ${notice ? `<div class="notice notice--error" role="alert">${text(notice)} <button data-action="dismiss" aria-label="Dismiss message">×</button></div>` : ''}
+      ${pendingElsewhere ? `<div class="notice">Another saved release has reference updates to review. <button data-action="select-quarter" data-id="${e(pendingElsewhere.id)}">Review ${text(formatQuarterLabel(pendingElsewhere.label))}</button></div>` : ''}
       ${mode === 'view' ? `<section class="timeline-section" aria-label="Release timeline">
         <div class="section-top"><h2>Quarter releases</h2></div>
         <div class="timeline-row">${timelineMarkup()}</div>
@@ -160,7 +166,7 @@ function render() {
       <div class="workspace-grid ${mode === 'edit' ? 'workspace-grid--edit' : ''}">
         <section class="bento-section" aria-label="Selected quarter bento">
           <div class="bento-heading"><div><h1>${text(quarterTitle(q))}</h1>${q.code || q.date ? `<p>${[q.code, q.date ? `Target: ${q.date}` : ''].filter(Boolean).map(text).join(' · ')}</p>` : ''}<div class="release-state">${q.draft ? '<span class="status">Draft</span>' : shortStatus(q.status)}${q.illustrative ? '<span class="example-badge">Illustrative example</span>' : ''}${q.referenceSource ? '<span class="example-badge">Figma reference copy · review source details</span>' : ''}</div></div>
-            <div class="bento-actions">${mode === 'view' ? `<button class="button button--blue" data-action="mode" data-mode="edit">${icon('edit')} Edit bento</button>` : `<button class="button button--outline" data-action="mode" data-mode="view">View bento</button>`}</div></div>
+            <div class="bento-actions">${referenceConflicts(q).length ? `<button class="button button--outline" data-action="review-reference">Review reference updates (${referenceConflicts(q).length})</button>` : ''}${mode === 'view' ? `<button class="button button--blue" data-action="mode" data-mode="edit">${icon('edit')} Edit bento</button>` : `<button class="button button--outline" data-action="mode" data-mode="view">View bento</button>`}</div></div>
           <div id="print-area"><div class="print-header"><div class="print-logo">V O L V O</div><h1>${text(quarterTitle(q))}</h1><p>${quarterTitle(q) !== formatQuarterLabel(q.label) ? `${text(formatQuarterLabel(q.label))} · ` : ''}${q.code ? `${text(q.code)} · ` : ''}${q.date ? `Target: ${text(q.date)} · ` : ''}${q.draft ? 'Draft' : e(statusLabel(q.status))}</p>${q.illustrative ? '<p>Illustrative example</p>' : ''}</div><div class="bento-artboard">${bentoMarkup(q)}</div></div>
           ${mode === 'edit' ? `<div class="canvas-actions"><button class="button button--outline" data-action="add-story">${icon('plus')} Add a candidate</button></div>` : ''}
         </section>
@@ -184,6 +190,26 @@ function showDialog(content, wide = false) {
 
 function dialogHeader(title, subtitle = '') {
   return `<div class="dialog-header"><div><h2>${e(title)}</h2>${subtitle ? `<p>${e(subtitle)}</p>` : ''}</div><button type="button" class="icon-button" data-dialog-action="close" aria-label="Close">${icon('close')}</button></div>`;
+}
+
+function referenceDialog() {
+  const notes = referenceConflicts(current());
+  const value = input => {
+    const image = safeImage(input);
+    if (image) return `<img class="reference-review__image" src="${image}" alt="Reference comparison image">`;
+    if (typeof input === 'object' && input !== null) return `<pre>${text(JSON.stringify(input, null, 2))}</pre>`;
+    return `<p>${text(input === undefined || input === null || input === '' ? '(empty)' : String(input))}</p>`;
+  };
+  showDialog(`${dialogHeader('Review reference updates', 'Your existing edits are kept until you choose otherwise.')}
+    <div class="reference-review">${notes.map(note => `<section class="reference-review__item">
+      <p>${text(note.message)}</p>
+      ${note.kind === 'field' ? `<div class="reference-review__values"><div><strong>Yours</strong>${value(note.local)}</div><div><strong>From Figma</strong>${value(note.incoming)}</div></div>` : ''}
+      <div class="reference-review__actions">
+        <button class="button button--outline" data-action="resolve-reference" data-id="${e(note.id)}" data-decision="keep-local">Keep mine</button>
+        ${['field', 'deleted-locally-changed-upstream', 'removed-upstream', 'added-unverified'].includes(note.kind) ? `<button class="button button--blue" data-action="resolve-reference" data-id="${e(note.id)}" data-decision="use-incoming">${note.kind === 'deleted-locally-changed-upstream' ? 'Restore source story' : note.kind === 'removed-upstream' ? 'Remove story' : 'Use source'}</button>` : ''}
+        ${note.kind === 'unmerged-copy' ? `<button class="button button--danger" data-action="resolve-reference" data-id="${e(note.id)}" data-decision="remove-copy">Delete this copy</button>` : ''}
+      </div>
+    </section>`).join('')}</div>`, true);
 }
 
 function quarterDialog(quarter) {
@@ -227,9 +253,13 @@ function inspectorMarkup() {
       <label>Platform reach <input name="platform" maxlength="120" value="${text(s.platform)}"></label></div>
       <label>Tile size <select name="tier">${options(TIERS, s.tier, tierLabel)}</select><small>Size is a visual choice, independent of impact and effort.</small></label>
       <label>Volvo icon <select name="icon"><option value="">No icon</option>${safeImage(s.iconData) ? `<option value="source"${selected('source', s.icon)}>Original reference icon</option>` : ''}${Object.entries(volvoIcons).map(([key, value]) => `<option value="${e(key)}"${selected(key, s.icon)}>${e(value.label)}</option>`).join('')}</select></label>
+      <label>Source labels <input name="sourceLabels" value="${text(s.sourceLabels)}" placeholder="e.g. NEW, OneHMI"><small>Separate labels with commas.</small></label>
       <label>Regional flags <input name="regions" value="${text(s.regions)}" pattern="[A-Za-z]{2}(\\s*,\\s*[A-Za-z]{2})*" placeholder="e.g. US, SE"><small>Two-letter country codes, separated by commas. Only add confirmed regional nuances.</small></label>
       <label>Bento image <input type="file" name="imageFile" accept="image/png,image/jpeg,image/webp"><small>${s.imageName ? `Current: ${text(s.imageName)}. ` : ''}PNG, JPEG or WebP; stored locally. S tiles use icons and text only.</small></label>
+      <label>Image presentation <select name="imageFit"><option value="cover"${selected(s.imageFit || 'cover', 'cover')}>Fill tile</option><option value="contain"${selected(s.imageFit, 'contain')}>Fit illustration</option></select></label>
       ${s.image ? '<label class="checkbox"><input type="checkbox" name="removeImage"> Remove current image</label>' : ''}
+      <label>Artwork overlay <input type="file" name="overlayFile" accept="image/png,image/jpeg,image/webp"><small>${s.overlayName ? `Current: ${text(s.overlayName)}. ` : ''}Optional second image layer; stored locally.</small></label>
+      ${s.imageOverlay ? '<label class="checkbox"><input type="checkbox" name="removeOverlay"> Remove artwork overlay</label>' : ''}
       <details class="inspector-more"><summary>Review and source details</summary>
         <div class="inspector-fields"><label>Status <select name="status">${options(STATUSES, s.status, statusLabel)}</select></label>
         <label>Copy review <select name="copyStatus">${options(['draft', 'approved'], s.copyStatus || 'draft', value => value === 'draft' ? 'Draft' : 'Approved')}</select></label>
@@ -252,10 +282,13 @@ function bindStoryEditor() {
   const form = document.querySelector('#story-form');
   const originalImage = draftStory.image || '';
   const originalImageName = draftStory.imageName || '';
+  const originalOverlay = draftStory.imageOverlay || '';
+  const originalOverlayName = draftStory.overlayName || '';
   let imageVersion = 0;
+  let overlayVersion = 0;
   const updatePreview = event => {
     if (['headline', 'summary'].includes(event.target.name) && form.elements.copyStatus.value === 'approved') form.elements.copyStatus.value = 'draft';
-    for (const key of ['headline', 'summary', 'tier', 'status', 'impact', 'effort', 'platform', 'category', 'detail', 'context', 'source', 'sourceTitle', 'copyStatus', 'icon', 'regions']) draftStory[key] = form.elements[key].value;
+    for (const key of ['headline', 'summary', 'tier', 'status', 'impact', 'effort', 'platform', 'category', 'detail', 'context', 'source', 'sourceTitle', 'copyStatus', 'icon', 'regions', 'imageFit', 'sourceLabels']) draftStory[key] = form.elements[key].value;
     draftDirty = true;
     const indicator = document.querySelector('#save-state');
     if (indicator) indicator.textContent = 'Unsaved candidate';
@@ -289,12 +322,42 @@ function bindStoryEditor() {
     draftStory.imageName = form.elements.removeImage.checked ? '' : originalImageName;
     document.querySelector('.bento-artboard').innerHTML = bentoMarkup(current());
   });
+  form.elements.overlayFile.addEventListener('change', async () => {
+    const version = ++overlayVersion;
+    const file = form.elements.overlayFile.files[0];
+    if (!file) {
+      draftStory.imageOverlay = form.elements.removeOverlay?.checked ? '' : originalOverlay;
+      draftStory.overlayName = form.elements.removeOverlay?.checked ? '' : originalOverlayName;
+      document.querySelector('.bento-artboard').innerHTML = bentoMarkup(current());
+      return;
+    }
+    try {
+      if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) throw new Error('Choose a PNG, JPEG, or WebP image.');
+      if (file.size > 8 * 1024 * 1024) throw new Error('Choose an image smaller than 8 MB.');
+      const overlay = await readFileAsDataUrl(file);
+      if (!form.isConnected || overlayVersion !== version) return;
+      draftStory.imageOverlay = overlay;
+      draftStory.overlayName = file.name;
+      document.querySelector('.bento-artboard').innerHTML = bentoMarkup(current());
+    } catch (error) {
+      if (form.isConnected) document.querySelector('#form-error').textContent = error.message;
+    }
+  });
+  form.elements.removeOverlay?.addEventListener('change', () => {
+    if (form.elements.overlayFile.files.length) return;
+    draftStory.imageOverlay = form.elements.removeOverlay.checked ? '' : originalOverlay;
+    draftStory.overlayName = form.elements.removeOverlay.checked ? '' : originalOverlayName;
+    document.querySelector('.bento-artboard').innerHTML = bentoMarkup(current());
+  });
   form.addEventListener('submit', async event => {
     event.preventDefault();
     const data = new FormData(form);
     const file = data.get('imageFile');
     let image = draftStory.image || '';
     let imageName = draftStory.imageName || '';
+    const overlayFile = data.get('overlayFile');
+    let overlay = draftStory.imageOverlay || '';
+    let overlayName = draftStory.overlayName || '';
     try {
       if (data.has('removeImage')) { image = ''; imageName = ''; }
       if (file && file.size) {
@@ -303,8 +366,16 @@ function bindStoryEditor() {
         image = await readFileAsDataUrl(file);
         imageName = file.name;
       }
-      for (const key of ['headline', 'summary', 'tier', 'status', 'impact', 'effort', 'platform', 'category', 'detail', 'context', 'source', 'sourceTitle', 'copyStatus', 'icon', 'regions']) draftStory[key] = String(data.get(key) || '').trim();
+      if (data.has('removeOverlay')) { overlay = ''; overlayName = ''; }
+      if (overlayFile && overlayFile.size) {
+        if (!['image/png', 'image/jpeg', 'image/webp'].includes(overlayFile.type)) throw new Error('Choose a PNG, JPEG, or WebP image.');
+        if (overlayFile.size > 8 * 1024 * 1024) throw new Error('Choose an image smaller than 8 MB.');
+        overlay = await readFileAsDataUrl(overlayFile);
+        overlayName = overlayFile.name;
+      }
+      for (const key of ['headline', 'summary', 'tier', 'status', 'impact', 'effort', 'platform', 'category', 'detail', 'context', 'source', 'sourceTitle', 'copyStatus', 'icon', 'regions', 'imageFit', 'sourceLabels']) draftStory[key] = String(data.get(key) || '').trim();
       draftStory.image = image; draftStory.imageName = imageName;
+      draftStory.imageOverlay = overlay; draftStory.overlayName = overlayName;
       if (draftIsNew) current().stories.push(draftStory);
       else Object.assign(storyFor(draftStory.id), draftStory);
       draftIsNew = false;
@@ -541,12 +612,26 @@ app.addEventListener('click', event => {
   const button = event.target.closest('[data-action]');
   if (!button) return;
   const { action, id: itemId } = button.dataset;
-  if (mode === 'edit' && draftDirty && ['mode', 'select-quarter', 'new-bento', 'add-story', 'cancel-story', 'edit-quarter', 'import', 'restore', 'print', 'figma-html', 'move-story', 'toggle-bento'].includes(action)) {
+  if (mode === 'edit' && draftDirty && ['home', 'mode', 'select-quarter', 'new-bento', 'add-story', 'cancel-story', 'edit-quarter', 'import', 'restore', 'print', 'figma-html', 'move-story', 'toggle-bento', 'review-reference'].includes(action)) {
     if (!confirm('Discard unsaved candidate changes?')) return;
     draftDirty = false;
     draftStory = draftIsNew ? null : structuredClone(storyFor(draftStory.id));
     draftIsNew = false;
     render();
+  }
+  if (action === 'home') { mode = 'view'; draftStory = null; draftIsNew = false; render(); window.scrollTo(0, 0); }
+  if (action === 'review-reference') referenceDialog();
+  if (action === 'resolve-reference') {
+    const decision = button.dataset.decision;
+    if ((decision === 'remove-copy' || decision === 'use-incoming' && referenceConflicts(current()).find(note => note.id === itemId)?.kind === 'removed-upstream') && !confirm('This will permanently remove the selected item from this workspace. Continue?')) return;
+    try {
+      workspace = applyReferenceConflict(workspace, current().id, itemId, decision, { confirmQuarterId: decision === 'remove-copy' ? current().id : undefined }).workspace;
+      draftStory = null; draftIsNew = false;
+      persist(); render();
+      if (referenceConflicts(current()).length) referenceDialog();
+    } catch (error) {
+      notice = error.message; render();
+    }
   }
   if (action === 'mode') { mode = button.dataset.mode; draftStory = null; draftIsNew = false; render(); }
   if (action === 'select-quarter') { workspace.selectedQuarter = itemId; mode = 'view'; draftStory = null; persist(); render(); }
@@ -645,23 +730,30 @@ async function start() {
   try {
     const saved = await loadWorkspace();
     workspace = saved ? validateWorkspace(saved) : exampleWorkspace();
-    let added = false;
+    let updated = false;
+    const referenceBaseline = import.meta.env.VITE_DISABLE_LOCAL_REFERENCES === '1' ? null : (await import('./reference-baseline-v2.json')).default;
     for (const bundle of localReferenceBundles) {
-      for (const reference of validateWorkspace(structuredClone(bundle)).quarters) {
-        if (typeof reference.referenceSource !== 'string' || !reference.referenceSource) throw new Error('A local reference release is missing its source identifier.');
-        if (workspace.quarters.some(quarter => quarter.referenceSource === reference.referenceSource && (quarter.referenceRevision || 1) === (reference.referenceRevision || 1))) continue;
-        reference.id = crypto.randomUUID();
-        for (const story of reference.stories) story.id = crypto.randomUUID();
-        workspace.quarters.push(reference);
-        added = true;
+      const result = reconcileReferences(workspace, bundle, { baseline: referenceBaseline });
+      workspace = result.workspace;
+      updated ||= result.changed;
+    }
+    if (localReferenceBundles.length) {
+      const examples = exampleWorkspace().quarters;
+      for (const quarter of [...workspace.quarters]) {
+        const example = examples.find(item => item.label === quarter.label);
+        const reference = workspace.quarters.find(item => item.referenceSource && item.label === quarter.label);
+        if (!quarter.illustrative || !example || !reference || !sameReferenceContent(quarter, example)) continue;
+        if (workspace.selectedQuarter === quarter.id) workspace.selectedQuarter = reference.id;
+        workspace.quarters.splice(workspace.quarters.indexOf(quarter), 1);
+        updated = true;
       }
     }
-    if (added) {
+    if (updated) {
       workspace.quarters.sort((a, b) => formatQuarterLabel(a.label).localeCompare(formatQuarterLabel(b.label)));
       const latest = [...workspace.quarters].reverse().find(quarter => quarter.referenceSource);
-      if (latest && (!saved || workspace.quarters.find(quarter => quarter.id === workspace.selectedQuarter)?.illustrative)) workspace.selectedQuarter = latest.id;
+      if (latest && !saved) workspace.selectedQuarter = latest.id;
     }
-    if (!saved || added) persist();
+    if (!saved || updated) persist();
     else saveState = 'saved';
     render();
   } catch (error) {

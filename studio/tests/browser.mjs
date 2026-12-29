@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { chromium } from 'playwright-core';
 import { strToU8, zipSync } from 'fflate';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
-import { blankQuarter, blankStory } from '../src/model.js';
+import { blankQuarter, blankStory, exampleWorkspace } from '../src/model.js';
 
 const executablePath = process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const url = process.env.BENTO_TEST_URL || 'http://127.0.0.1:4173/';
@@ -12,7 +12,11 @@ const context = await browser.newContext({ viewport: { width: 1440, height: 900 
 const page = await context.newPage();
 const errors = [];
 page.on('pageerror', error => errors.push(error.message));
-page.on('dialog', dialog => dialog.accept());
+let dismissNextDialog = false;
+page.on('dialog', dialog => {
+  if (dismissNextDialog) { dismissNextDialog = false; return dialog.dismiss(); }
+  return dialog.accept();
+});
 
 async function editCandidate(name) {
   const picker = page.locator('.candidate-picker');
@@ -36,9 +40,57 @@ function workbook() {
   return Buffer.from(zipSync(Object.fromEntries(Object.entries(files).map(([name, content]) => [name, strToU8(content)]))));
 }
 
+async function seedIllustrativeExample(target) {
+  const fixture = exampleWorkspace().quarters[1];
+  fixture.title = 'Example workspace';
+  await target.getByRole('button', { name: 'Edit bento' }).waitFor();
+  await target.waitForFunction(async () => {
+    const db = await new Promise((resolve, reject) => {
+      const request = indexedDB.open('software-bento-studio', 1);
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    const value = await new Promise((resolve, reject) => {
+      const request = db.transaction('workspace').objectStore('workspace').get('current');
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    }, null, { timeout: 10000 });
+    db.close();
+    return !!value;
+  });
+  await target.evaluate(async quarter => {
+    const db = await new Promise((resolve, reject) => {
+      const request = indexedDB.open('software-bento-studio', 1);
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction('workspace', 'readwrite');
+      const store = tx.objectStore('workspace');
+      const request = store.get('current');
+      request.onsuccess = () => {
+        request.result.quarters.push(quarter);
+        request.result.quarters.sort((a, b) => a.label.localeCompare(b.label));
+        store.put(request.result, 'current');
+      };
+      tx.oncomplete = resolve;
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  }, fixture);
+  await target.reload();
+}
+
 try {
   await page.goto(url);
   await page.locator('.example-badge').waitFor();
+  const fillsMediumRow = await page.locator('.bento-zone--medium').evaluate(zone => {
+    const last = zone.lastElementChild.getBoundingClientRect();
+    const first = zone.children[zone.children.length - 2].getBoundingClientRect();
+    const bounds = zone.getBoundingClientRect();
+    return Math.abs(first.left - bounds.left) < 1 && Math.abs(last.right - bounds.right) < 1 && Math.abs(first.top - last.top) < 1;
+  });
+  assert.equal(fillsMediumRow, true, 'An odd final medium tile fills its row rather than leaving an empty cell.');
   assert.equal(await page.locator('.inspector').count(), 0, 'The default view should not expose composer controls.');
   assert.equal(await page.locator('.score-pair').count(), 0, 'The default view should not expose edit parameters.');
   assert.equal(await page.locator('.story-row .icon-button').count(), 0, 'The default candidate list should be read-only.');
@@ -51,12 +103,17 @@ try {
   assert.equal(await page.locator('.quarter.is-active').evaluate(element => getComputedStyle(element).borderBottomWidth), '1px');
   assert.equal(await page.getByRole('button', { name: 'Edit bento' }).evaluate(element => getComputedStyle(element).borderColor), 'rgb(126, 150, 255)');
   assert.equal(await page.getByText('Export bento', { exact: true }).evaluate(element => getComputedStyle(element).borderColor), 'rgb(126, 150, 255)');
+  await seedIllustrativeExample(page);
   await page.getByRole('button', { name: 'Make a new bento' }).click();
   await page.getByRole('heading', { name: '2027-Q2 Release' }).waitFor();
   await page.locator('.inspector').waitFor();
   assert.equal(await page.locator('.example-badge').count(), 0, 'New releases should not inherit the example marker.');
-  await page.getByRole('button', { name: 'View bento' }).click();
+  await page.getByRole('button', { name: 'Bento Studio home' }).click();
+  assert.equal(await page.locator('.inspector').count(), 0, 'Home returns to the timeline viewer.');
+  assert.equal(await page.locator('.quarter.is-active').innerText(), '2027-Q2 Release', 'Home keeps the current release selected.');
   await page.getByRole('button', { name: /2026-Q3 Release/ }).click();
+  await page.getByText('Other versions', { exact: true }).click();
+  await page.getByRole('button', { name: '2026-Q3 Release · Illustrative workspace' }).click();
   assert.equal(await page.locator('.example-badge').count(), 1, 'Existing example releases should retain their marker.');
   const viewOrder = await page.locator('.story-tile').evaluateAll(elements => elements.map(element => element.dataset.id));
   await page.getByRole('button', { name: 'Edit bento' }).click();
@@ -65,6 +122,9 @@ try {
   await page.getByLabel('Value-led headline').fill('A clearer journey');
   await page.getByLabel('Supporting detail').fill('Know what to expect.');
   assert.match(await page.locator('.story-tile.is-selected').innerText(), /A clearer journey/, 'Changes preview in the selected tile.');
+  dismissNextDialog = true;
+  await page.getByRole('button', { name: 'Bento Studio home' }).click();
+  assert.equal(await page.getByLabel('Value-led headline').inputValue(), 'A clearer journey', 'Cancelling home navigation preserves the unsaved candidate.');
   await page.getByText('Review and source details').click();
   await page.locator('#story-form select[name="impact"]').selectOption('XL');
   await page.locator('#story-form select[name="effort"]').selectOption('S');
@@ -144,16 +204,17 @@ try {
   await page.getByText('Backup restored on this device.').waitFor();
 
   const legacy = JSON.parse(await readFile('bento-data.json', 'utf8'));
+  const tileCountBeforeImport = await page.locator('.story-tile').count();
   await page.getByRole('button', { name: 'Import source' }).click();
   await page.locator('#source-file').setInputFiles({ name: 'bento-data.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(legacy)) });
   await page.locator('#legacy-form').waitFor();
   assert.equal(await page.locator('#legacy-form input[name="story"]').count(), legacy.features.length);
   for (const checkbox of await page.locator('#legacy-form input[name="story"]').all()) await checkbox.check();
   await page.getByRole('button', { name: 'Add selected candidates' }).click();
-  assert.equal(await page.locator('.story-tile').count(), 5, 'Imported candidates do not enter the bento automatically.');
+  assert.equal(await page.locator('.story-tile').count(), tileCountBeforeImport, 'Imported candidates do not enter the bento automatically.');
   if (!await page.locator('.candidate-picker').evaluate(element => element.open)) await page.locator('.candidate-picker summary').click();
   await page.getByRole('button', { name: `Add ${legacy.features.at(-1).headline} to bento` }).click();
-  assert.equal(await page.locator('.story-tile').count(), 6, await page.locator('.candidate-picker').innerText());
+  assert.equal(await page.locator('.story-tile').count(), tileCountBeforeImport + 1, await page.locator('.candidate-picker').innerText());
 
   await page.getByRole('button', { name: 'View bento', exact: true }).click();
   await page.getByRole('button', { name: 'Edit bento' }).waitFor();
@@ -200,6 +261,9 @@ try {
   const editorContext = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const editorPage = await editorContext.newPage();
   await editorPage.goto(url);
+  await seedIllustrativeExample(editorPage);
+  await editorPage.getByText('Other versions', { exact: true }).click();
+  await editorPage.getByRole('button', { name: '2026-Q3 Release · Illustrative workspace' }).click();
   await editorPage.getByRole('button', { name: 'Edit bento' }).click();
   await editorPage.getByRole('button', { name: 'Edit bento candidate: A clearer view of your journey' }).click();
   assert.equal(await editorPage.getByRole('button', { name: 'Move down' }).isDisabled(), true, 'A lone lead has no same-size neighbor.');
@@ -297,6 +361,7 @@ try {
   assert.doesNotMatch(exported, /Capacity story 13|Capacity story 15/);
   assert.match(exported, /data:image\/svg\+xml/, 'The HTML snapshot embeds the selected Volvo icon.');
   await capacityPage.reload();
+  await capacityPage.locator('.story-tile').first().waitFor();
   assert.equal(await capacityPage.locator('.story-tile').count(), 14);
 
   await capacityPage.getByRole('button', { name: 'Edit bento' }).click();

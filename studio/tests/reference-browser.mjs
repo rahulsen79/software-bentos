@@ -5,6 +5,7 @@ import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 
 await access('studio/src/local/references.json');
 const bundle = JSON.parse(await readFile('studio/src/local/references.json', 'utf8'));
+const baseline = JSON.parse(await readFile('studio/src/reference-baseline-v2.json', 'utf8'));
 const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true });
 const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
 const page = await context.newPage();
@@ -15,7 +16,7 @@ try {
   await page.goto(process.env.BENTO_TEST_URL || 'http://127.0.0.1:4173/');
   await page.getByText('Figma reference copy · review source details').waitFor();
   assert.equal(await page.locator('.quarter').count(), 5);
-  assert.equal(await page.getByText('Other versions').count(), 1);
+  assert.equal(await page.getByText('Other versions').count(), 0, 'Unedited examples do not duplicate the references.');
   assert.equal(await page.locator('.release-state').innerText().then(text => text.includes('Draft')), true);
   const htmlEvent = page.waitForEvent('download');
   await page.getByText('Export bento', { exact: true }).click();
@@ -32,6 +33,13 @@ try {
   for (const reference of bundle.quarters) {
     await page.locator('.quarter').filter({ hasText: reference.label }).click();
     assert.equal(await page.locator('.story-tile').count(), reference.stories.length);
+    assert.equal(await page.locator('.story-tile__image').count(), reference.stories.filter(story => story.tier !== 'small' && story.image).length);
+    assert.equal(await page.locator('.story-tile__overlay').count(), reference.stories.filter(story => story.tier !== 'small' && story.imageOverlay).length);
+    await page.waitForFunction(() => [...document.querySelectorAll('.story-tile img')].every(image => image.complete && image.naturalWidth > 0));
+    for (const story of reference.stories.filter(item => item.sourceLabels)) {
+      const tile = page.locator('.story-tile').filter({ hasText: story.headline });
+      for (const label of story.sourceLabels.split(',').map(value => value.trim())) assert.ok((await tile.innerText()).includes(label), `${reference.label} omitted source label ${label}`);
+    }
     await page.evaluate(() => { window.printCalled = false; window.print = () => { window.printCalled = true; }; });
     await page.getByText('Export bento', { exact: true }).click();
     await page.getByRole('button', { name: 'PDF', exact: true }).click();
@@ -94,9 +102,11 @@ try {
   });
   await page.reload();
   assert.ok((await page.locator('.story-tile').first().innerText()).includes(`${savedHeadline} revised`), 'An older edited reference is preserved and remains selected.');
-  await page.locator('.timeline-versions summary').click();
-  await page.getByRole('button', { name: /2027-Q1 Release · Reference copy v2/ }).click();
-  assert.equal(await page.locator('.release-state').innerText().then(text => text.includes('Draft')), true);
+  assert.equal(await page.getByText('Other versions').count(), 0, 'Refreshing an edited release does not add another copy.');
+  await page.getByRole('button', { name: /Review reference updates/ }).click();
+  assert.match(await page.locator('.reference-review').innerText(), /your .* was kept/i);
+  await page.getByRole('button', { name: 'Keep mine' }).first().click();
+  if (await page.locator('dialog[open]').count()) await page.locator('dialog').getByRole('button', { name: 'Close' }).click();
   const selectedId = await page.locator('.quarter.is-active').getAttribute('data-id');
   await page.waitForFunction(async id => {
     const db = await new Promise((resolve, reject) => {
@@ -116,9 +126,40 @@ try {
   await page.reload();
   await page.locator('.quarter.is-active').waitFor();
   assert.equal(await page.locator('.quarter').count(), 5);
-  await page.locator('.timeline-versions summary').click();
-  assert.equal(await page.getByRole('button', { name: /2027-Q1 Release · Reference copy v1/ }).count(), 1, 'An updated bundle is added only once and keeps the previous copy.');
+  assert.equal(await page.getByText('Other versions').count(), 0, 'The same reference is not duplicated on reload.');
   assert.deepEqual(errors, []);
+  const migrationContext = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const migrationPage = await migrationContext.newPage();
+  await migrationPage.goto(process.env.BENTO_TEST_URL || 'http://127.0.0.1:4173/');
+  await migrationPage.getByText('Figma reference copy · review source details').waitFor();
+  const older = structuredClone(baseline);
+  const previous = older.quarters.find(quarter => quarter.referenceSource === '3333:4580');
+  previous.stories.find(story => story.source.endsWith('3333:4597')).headline = 'My steering edit';
+  older.selectedQuarter = previous.id;
+  await migrationPage.evaluate(async workspace => {
+    const db = await new Promise((resolve, reject) => {
+      const request = indexedDB.open('software-bento-studio', 1);
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction('workspace', 'readwrite');
+      tx.objectStore('workspace').put(workspace, 'current');
+      tx.oncomplete = resolve;
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  }, older);
+  await migrationPage.reload();
+  await migrationPage.getByRole('button', { name: 'View bento candidate: My steering edit' }).waitFor();
+  assert.equal(await migrationPage.locator('.quarter').count(), 5);
+  assert.equal(await migrationPage.getByText('Other versions').count(), 0);
+  await migrationPage.getByRole('button', { name: /Review reference updates/ }).click();
+  const conflict = migrationPage.locator('.reference-review__item').filter({ hasText: 'your headline was kept' });
+  assert.match(await conflict.innerText(), /Resume Pilot Assist from steering wheel/);
+  await conflict.getByRole('button', { name: 'Use source' }).click();
+  await migrationPage.getByRole('button', { name: 'View bento candidate: Resume Pilot Assist from steering wheel' }).waitFor();
+  await migrationContext.close();
   console.log('Reference releases, draft status, persistent loading and 16:9 PDF verified.');
 } finally {
   await browser.close();
