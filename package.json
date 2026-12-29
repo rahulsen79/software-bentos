@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite studio --host 127.0.0.1",
     "build": "vite build studio --outDir ../dist",
+    "build:pages": "vite build studio --outDir ../studio-live --base /software-bentos/studio-live/",
     "preview": "vite preview studio --host 127.0.0.1 --outDir ../dist",
     "test": "node --test studio/tests/*.test.js",
     "test:browser": "node studio/tests/browser.mjs"
